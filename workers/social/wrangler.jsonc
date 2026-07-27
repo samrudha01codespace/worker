@@ -1,0 +1,17 @@
+{
+  "name": "smms-social",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-01-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "d1_databases": [
+    { "binding": "DB", "database_name": "smms-users", "database_id": "3a961e14-4877-4e28-bc3c-00ac5912b275" }
+  ],
+  "kv_namespaces": [
+    { "binding": "CACHE", "id": "5842c06c2ef94584950336c1e0301ded" }
+  ],
+  "queues": {
+    "producers": [
+      { "queue": "smms-post-publish", "binding": "POST_QUEUE" }
+    ]
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "smms-media",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-01-01",
+  "r2_buckets": [
+    { "binding": "MEDIA_BUCKET", "bucket_name": "smms-media" }
+  ],
+  "queues": {
+    "producers": [
+      { "queue": "smms-media-process", "binding": "MEDIA_QUEUE" }
+    ]
+  }
+}

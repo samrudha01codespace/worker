@@ -1,0 +1,16 @@
+{
+  "name": "smms-webhook",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-01-01",
+  "durable_objects": {
+    "bindings": [
+      { "name": "WEBHOOK_DO", "class_name": "WebhookDO" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["WebhookDO"] }
+  ],
+  "kv_namespaces": [
+    { "binding": "VERIFY_TOKENS", "id": "a780839cd99347db9b560c7d86c168b3" }
+  ]
+}

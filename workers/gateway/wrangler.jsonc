@@ -1,0 +1,23 @@
+{
+  "name": "smms-gateway",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-01-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "services": [
+    { "binding": "AUTH", "service": "smms-auth" },
+    { "binding": "SOCIAL", "service": "smms-social" },
+    { "binding": "ADS", "service": "smms-ads" },
+    { "binding": "WEBHOOK", "service": "smms-webhook" },
+    { "binding": "MEDIA", "service": "smms-media" }
+  ],
+  "kv_namespaces": [
+    { "binding": "JWT_CACHE", "id": "e4f5287cd81c408780234639ab978d55" },
+    { "binding": "RATE_LIMIT", "id": "c6153dd3d88d4385b5d455bfb90170bb" }
+  ],
+  "migrations": [
+    { "tag": "v2", "deleted_classes": ["RateLimitDO"] }
+  ],
+  "vars": {
+    "JWT_SECRET": "change-me-in-production"
+  }
+}
