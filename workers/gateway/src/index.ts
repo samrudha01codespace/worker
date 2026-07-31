@@ -8,6 +8,7 @@ export interface GatewayEnv {
   ADS: Fetcher;
   WEBHOOK: Fetcher;
   MEDIA: Fetcher;
+  PRODUCTS: Fetcher;
   JWT_CACHE: KVNamespace;
   RATE_LIMIT: KVNamespace;
   JWT_SECRET: string;
@@ -38,6 +39,7 @@ app.all('/api/v1/auth/*', async (c) => {
 app.use('/api/v1/social/*', authMiddleware);
 app.use('/api/v1/ads/*', authMiddleware);
 app.use('/api/v1/media/*', authMiddleware);
+app.use('/api/v1/products/*', authMiddleware);
 
 // ─── Service routing ────────────────────────────────
 app.all('/api/v1/social/*', async (c) => {
@@ -62,6 +64,12 @@ app.all('/api/v1/media/*', async (c) => {
   const url = new URL(c.req.url);
   url.pathname = url.pathname.replace(/^\/api\/v1\/media/, '') || '/';
   return c.env.MEDIA.fetch(new Request(url.toString(), c.req.raw));
+});
+
+app.all('/api/v1/products/*', async (c) => {
+  const url = new URL(c.req.url);
+  url.pathname = url.pathname.replace(/^\/api\/v1\/products/, '') || '/';
+  return c.env.PRODUCTS.fetch(new Request(url.toString(), c.req.raw));
 });
 
 // ─── 404 fallback ───────────────────────────────────

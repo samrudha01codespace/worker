@@ -8,7 +8,8 @@
     { "binding": "SOCIAL", "service": "smms-social" },
     { "binding": "ADS", "service": "smms-ads" },
     { "binding": "WEBHOOK", "service": "smms-webhook" },
-    { "binding": "MEDIA", "service": "smms-media" }
+    { "binding": "MEDIA", "service": "smms-media" },
+    { "binding": "PRODUCTS", "service": "smms-products" }
   ],
   "kv_namespaces": [
     { "binding": "JWT_CACHE", "id": "e4f5287cd81c408780234639ab978d55" },

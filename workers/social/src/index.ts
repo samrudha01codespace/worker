@@ -6,6 +6,8 @@ import { youtubeRoutes } from './routes/youtube';
 import { twitterRoutes } from './routes/twitter';
 import { linkedinRoutes } from './routes/linkedin';
 import { threadsRoutes } from './routes/threads';
+import { commerceRoutes } from './routes/commerce';
+import { marketingRoutes } from './routes/marketing';
 import { errorHandler } from '@smms/shared';
 
 export interface SocialEnv {
@@ -26,6 +28,8 @@ app.route('/youtube', youtubeRoutes);
 app.route('/twitter', twitterRoutes);
 app.route('/linkedin', linkedinRoutes);
 app.route('/threads', threadsRoutes);
+app.route('/commerce', commerceRoutes);
+app.route('/marketing', marketingRoutes);
 
 app.notFound((c) => c.json({ success: false, error: 'Not found' }, 404));
 app.onError((err, c) => errorHandler(err));

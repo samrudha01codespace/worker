@@ -93,3 +93,49 @@ export interface PresignedURLResponse {
   key: string;
   public_url: string;
 }
+
+// ─── Products ──────────────────────────────────────
+export interface Product {
+  id: string;
+  name: string;
+  price: number;
+  quantity: number;
+  category: string;
+  description: string;
+  attributes: Record<string, string>;
+  image_url: string;
+  created_at?: string;
+}
+
+export interface CheckoutProduct {
+  id: string;
+  name: string;
+  price: number;
+  quantity: number;
+  attributes?: Record<string, string>;
+}
+
+export interface CheckoutRequest {
+  phone: string;
+  customerName?: string;
+  products: CheckoutProduct[];
+  pointsRedeemed?: number;
+}
+
+export interface CheckoutResponse {
+  id: string;
+  timestamp: number;
+  grossPrice: number;
+  totalPrice: number;
+  pointsEarned: number;
+  pointsRedeemed: number;
+  newTotalPoints: number;
+}
+
+export interface CustomerLoyalty {
+  phone: string;
+  name?: string;
+  total_points: number;
+  created_at: string;
+  updated_at: string;
+}
