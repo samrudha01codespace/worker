@@ -4,6 +4,6 @@
   "compatibility_date": "2025-01-01",
   "compatibility_flags": ["nodejs_compat"],
   "d1_databases": [
-    { "binding": "DB", "database_name": "smms-users", "database_id": "3a961e14-4877-4e28-bc3c-00ac5912b275" }
+    { "binding": "DB", "database_name": "smms-users", "database_id": "3a961e14-4877-4e28-bc3c-00ac5912b275", "migrations_dir": "../../migrations" }
   ]
 }

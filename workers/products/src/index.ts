@@ -12,6 +12,14 @@ const app = new Hono<{ Bindings: ProductsEnv }>();
 
 app.use('*', cors({ origin: '*', allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'], allowHeaders: ['Content-Type', 'Authorization'] }));
 
+app.use('*', async (c, next) => {
+  const userId = c.req.header('X-User-Id');
+  const userEmail = c.req.header('X-User-Email');
+  if (userId) c.set('userId' as never, userId as never);
+  if (userEmail) c.set('userEmail' as never, userEmail as never);
+  await next();
+});
+
 app.get('/', (c) => c.json({ service: 'smms-products', status: 'ok' }));
 
 app.route('/products', productsRoutes);

@@ -39,6 +39,7 @@ app.all('/api/v1/auth/*', async (c) => {
 app.use('/api/v1/social/*', authMiddleware);
 app.use('/api/v1/ads/*', authMiddleware);
 app.use('/api/v1/media/*', authMiddleware);
+app.use('/api/v1/products', authMiddleware);
 app.use('/api/v1/products/*', authMiddleware);
 
 // ─── Service routing ────────────────────────────────
@@ -66,10 +67,34 @@ app.all('/api/v1/media/*', async (c) => {
   return c.env.MEDIA.fetch(new Request(url.toString(), c.req.raw));
 });
 
+function forwardWithUser(c: any, url: URL): Request {
+  const req = new Request(url.toString(), c.req.raw);
+  const userId = c.get('userId');
+  const userEmail = c.get('userEmail');
+  if (userId) req.headers.set('X-User-Id', userId);
+  if (userEmail) req.headers.set('X-User-Email', userEmail);
+  return req;
+}
+
+app.all('/api/v1/products', async (c) => {
+  const url = new URL(c.req.url);
+  url.pathname = '/products';
+  return c.env.PRODUCTS.fetch(forwardWithUser(c, url));
+});
+app.all('/api/v1/products/checkout', async (c) => {
+  const url = new URL(c.req.url);
+  url.pathname = '/checkout';
+  return c.env.PRODUCTS.fetch(forwardWithUser(c, url));
+});
+app.all('/api/v1/products/checkout/*', async (c) => {
+  const url = new URL(c.req.url);
+  url.pathname = url.pathname.replace(/^\/api\/v1\/products\/checkout/, '/checkout');
+  return c.env.PRODUCTS.fetch(forwardWithUser(c, url));
+});
 app.all('/api/v1/products/*', async (c) => {
   const url = new URL(c.req.url);
-  url.pathname = url.pathname.replace(/^\/api\/v1\/products/, '') || '/';
-  return c.env.PRODUCTS.fetch(new Request(url.toString(), c.req.raw));
+  url.pathname = url.pathname.replace(/^\/api\/v1\/products/, '/products');
+  return c.env.PRODUCTS.fetch(forwardWithUser(c, url));
 });
 
 // ─── 404 fallback ───────────────────────────────────
