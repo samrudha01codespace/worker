@@ -118,7 +118,7 @@ async function metaDelete(url: string, accessToken: string): Promise<unknown> {
 // ─── Catalog Management ────────────────────────────
 
 export async function createCatalog(businessId: string, name: string, accessToken: string): Promise<string> {
-  const data = await metaPost(`${META_BASE}/${businessId}/owned_product_catalogs`, { name, vertical: 'COMMERCE' }, accessToken) as Record<string, unknown>;
+  const data = await metaPost(`${META_BASE}/${businessId}/owned_product_catalogs`, { name, vertical: 'commerce' }, accessToken) as Record<string, unknown>;
   return data.id as string;
 }
 
@@ -148,24 +148,45 @@ export interface MetaProduct {
   brand?: string;
   product_category?: string;
   custom_label_0?: string;
+  sale_price?: string;
+  sale_price_effective_date?: string;
+}
+
+function metaProductData(product: MetaProduct): Record<string, unknown> {
+  const data: Record<string, unknown> = {
+    id: product.id,
+    title: product.title,
+    description: product.description,
+    availability: product.availability,
+    condition: product.condition,
+    price: product.price,
+    link: product.link,
+    image_link: product.image_link,
+    brand: product.brand,
+    product_category: product.product_category,
+    custom_label_0: product.custom_label_0,
+  };
+  if (product.sale_price !== undefined) {
+    data.sale_price = product.sale_price;
+  }
+  if (product.sale_price_effective_date !== undefined) {
+    data.sale_price_effective_date = product.sale_price_effective_date;
+  }
+  return data;
 }
 
 export async function addProductToCatalog(catalogId: string, product: MetaProduct, accessToken: string): Promise<string> {
-  // Remove 'id' from data — Meta expects it only in retailer_id, not duplicated in the data payload
-  const { id: _id, ...productData } = product;
+  // items_batch: id goes inside data, NOT as top-level retailer_id
   const data = await metaPost(`${META_BASE}/${catalogId}/items_batch`, {
     item_type: 'PRODUCT_ITEM',
     requests: [{
       method: 'UPDATE',
-      retailer_id: _id,
-      data: productData
+      data: metaProductData(product),
     }]
   }, accessToken) as Record<string, unknown>;
-  const handles = data.handles as string[] | undefined;
-  if (handles && handles.length > 0) {
-    return handles[0];
-  }
-  return data.id as string;
+  // items_batch returns { handles: ["..."] } for async processing
+  const handles = (data.handles as string[]) || [];
+  return handles[0] || (data.handle as string) || (data.id as string) || '';
 }
 
 export interface BatchSyncResult {
@@ -175,34 +196,79 @@ export interface BatchSyncResult {
   error?: string;
 }
 
+export interface BatchSubmitResult {
+  handle: string;
+  total_products: number;
+  validation_errors: Record<string, string>; // retailer_id -> error message
+}
+
 export async function addProductsBatchToCatalog(
   catalogId: string,
   products: MetaProduct[],
   accessToken: string
-): Promise<BatchSyncResult[]> {
-  if (products.length === 0) return [];
+): Promise<BatchSubmitResult> {
+  if (products.length === 0) return { handle: '', total_products: 0, validation_errors: {} };
 
-  const requests = products.map((product) => {
-    const { id: _id, ...productData } = product;
-    return {
-      method: 'UPDATE',
-      retailer_id: _id,
-      data: productData,
-    };
-  });
+  // items_batch: id goes inside data for each request
+  const requests = products.map((product) => ({
+    method: 'UPDATE',
+    data: metaProductData(product),
+  }));
 
   const data = await metaPost(`${META_BASE}/${catalogId}/items_batch`, {
     item_type: 'PRODUCT_ITEM',
     requests,
   }, accessToken) as Record<string, unknown>;
 
+  // items_batch returns { handles: ["..."] } for async batch processing
   const handles = (data.handles as string[]) || [];
+  const handle = handles[0] || (data.handle as string) || '';
 
-  return products.map((product, index) => ({
-    product_id: product.id,
-    success: true,
-    meta_product_id: handles[index] || (data.id as string),
-  }));
+  // validation_status contains per-item validation errors detected at submit time
+  const validationErrors: Record<string, string> = {};
+  const validationStatus = (data.validation_status as Array<{
+    retailer_id?: string;
+    errors?: Array<{ message?: string }>;
+  }>) || [];
+  for (const vs of validationStatus) {
+    if (vs.retailer_id && vs.errors && vs.errors.length > 0) {
+      validationErrors[vs.retailer_id] = vs.errors.map((e) => e.message || 'Validation error').join('; ');
+    }
+  }
+
+  return { handle, total_products: products.length, validation_errors: validationErrors };
+}
+
+// ─── Batch Status Checking ────────────────────────
+
+export interface BatchStatusResult {
+  status: string; // 'FINISHED' | 'IN_PROGRESS' | ...
+  errors_total_count: number;
+  warnings_total_count: number;
+  ids_of_invalid_requests: string[];
+}
+
+export async function checkBatchRequestStatus(
+  catalogId: string,
+  handle: string,
+  accessToken: string
+): Promise<BatchStatusResult> {
+  // Response shape: { data: [ { handle, status: "finished", errors_total_count, ids_of_invalid_requests, ... } ] }
+  const fields = 'handle,status,errors_total_count,warnings_total_count,ids_of_invalid_requests';
+  const data = await metaGet(
+    `${META_BASE}/${catalogId}/check_batch_request_status?handle=${encodeURIComponent(handle)}&load_ids_of_invalid_requests=true&fields=${fields}`,
+    accessToken
+  ) as Record<string, unknown>;
+
+  const entries = (data.data as Array<Record<string, unknown>>) || [];
+  const entry = entries[0] || {};
+
+  return {
+    status: ((entry.status as string) || 'UNKNOWN').toUpperCase(),
+    errors_total_count: (entry.errors_total_count as number) || 0,
+    warnings_total_count: (entry.warnings_total_count as number) || 0,
+    ids_of_invalid_requests: (entry.ids_of_invalid_requests as string[]) || [],
+  };
 }
 
 export function isRateLimitError(err: unknown): boolean {
@@ -263,7 +329,76 @@ export async function getUserPages(accessToken: string): Promise<MetaPage[]> {
   return (data.data as MetaPage[]) || [];
 }
 
+// Fetch existing product URLs from a Meta catalog, keyed by retailer_id.
+// Used to backfill product_url for products whose link was set outside SMMS
+// (e.g. via Commerce Manager) so sync doesn't overwrite it with a placeholder.
+export async function getCatalogProductUrls(catalogId: string, accessToken: string): Promise<Record<string, string>> {
+  const urls: Record<string, string> = {};
+  let url: string | undefined = `${META_BASE}/${catalogId}/products?fields=retailer_id,url&limit=100`;
+  let pages = 0;
+  while (url && pages < 50) {
+    const data = await metaGet(url, accessToken) as Record<string, unknown>;
+    const items = (data.data as Array<{ retailer_id?: string; url?: string }>) || [];
+    for (const item of items) {
+      if (item.retailer_id && item.url && !item.url.startsWith('https://smms.app/')) {
+        urls[item.retailer_id] = item.url;
+      }
+    }
+    const paging = data.paging as { next?: string } | undefined;
+    url = paging?.next;
+    pages++;
+  }
+  return urls;
+}
+
+// ─── Product Sets ──────────────────────────────────
+
+export interface MetaProductSet {
+  id: string;
+  name: string;
+  product_count?: number;
+  filter?: string | Record<string, unknown>;
+}
+
+export async function createProductSet(
+  catalogId: string,
+  name: string,
+  retailerIds: string[],
+  accessToken: string
+): Promise<string> {
+  // Meta expects filter as a JSON-encoded rule string:
+  // { "retailer_id": { "is_any": ["pid1", "pid2"] } }
+  const data = await metaPost(`${META_BASE}/${catalogId}/product_sets`, {
+    name,
+    filter: JSON.stringify({ retailer_id: { is_any: retailerIds } }),
+  }, accessToken) as Record<string, unknown>;
+  return data.id as string;
+}
+
+export async function getProductSets(catalogId: string, accessToken: string): Promise<MetaProductSet[]> {
+  const data = await metaGet(
+    `${META_BASE}/${catalogId}/product_sets?fields=id,name,product_count,filter`,
+    accessToken
+  ) as Record<string, unknown>;
+  return (data.data as MetaProductSet[]) || [];
+}
+
+export async function deleteProductSet(setId: string, accessToken: string): Promise<void> {
+  await metaDelete(`${META_BASE}/${setId}`, accessToken);
+}
+
 // ─── Helpers ───────────────────────────────────────
+
+function formatSaleDatePart(value: string): string {
+  // Accept YYYY-MM-DD or full datetime; Meta wants YYYY-MM-DDTHH:MM
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    return `${value}T00:00`;
+  }
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(value)) {
+    return value.slice(0, 16);
+  }
+  return value;
+}
 
 export function buildMetaProduct(product: {
   id: string;
@@ -274,11 +409,15 @@ export function buildMetaProduct(product: {
   description?: string;
   attributes?: Record<string, string>;
   image_url?: string;
+  product_url?: string;
+  sale_price?: number | null;
+  sale_price_start?: string | null;
+  sale_price_end?: string | null;
 }, shopUrl?: string): MetaProduct {
   const availability = product.quantity > 0 ? 'in stock' : 'out of stock';
-  const link = shopUrl || `https://smms.app/products/${product.id}`;
+  const link = product.product_url || shopUrl || `https://smms.app/products/${product.id}`;
 
-  return {
+  const meta: MetaProduct = {
     id: product.id,
     title: product.name,
     description: product.description || product.name,
@@ -292,4 +431,14 @@ export function buildMetaProduct(product: {
       ? Object.entries(product.attributes).map(([k, v]) => `${k}:${v}`).join(',')
       : undefined,
   };
+
+  if (product.sale_price != null && product.sale_price !== undefined) {
+    meta.sale_price = `${product.sale_price} INR`;
+  }
+  if (product.sale_price_start && product.sale_price_end) {
+    meta.sale_price_effective_date =
+      `${formatSaleDatePart(product.sale_price_start)}/${formatSaleDatePart(product.sale_price_end)}`;
+  }
+
+  return meta;
 }

@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import type { ProductsEnv } from '../index';
-import { createCatalog, addProductToCatalog, addProductsBatchToCatalog, updateProduct as metaUpdateProduct, deleteProduct as metaDeleteProduct, buildMetaProduct, MetaCommerceError, getUserInfo, getUserBusinesses, getUserPages, getCatalogs, retryWithBackoff, isRateLimitError } from '../services/meta-commerce';
+import { createCatalog, addProductToCatalog, addProductsBatchToCatalog, deleteProduct as metaDeleteProduct, buildMetaProduct, MetaCommerceError, getUserInfo, getUserBusinesses, getUserPages, getCatalogs, getCatalogProductUrls, retryWithBackoff, isRateLimitError, checkBatchRequestStatus, createProductSet, getProductSets, deleteProductSet } from '../services/meta-commerce';
 
 type Variables = { userId: string; userEmail: string };
 
@@ -18,10 +18,46 @@ async function getShopConfig(db: D1Database, userId: string) {
   } | null;
 }
 
+async function getFacebookToken(db: D1Database, userId: string, fallback?: string | null): Promise<string | null> {
+  const tokenRow = await db.prepare(
+    'SELECT access_token FROM oauth_tokens WHERE user_id = ? AND platform = ?'
+  ).bind(userId, 'facebook').first() as { access_token: string } | null;
+  return tokenRow?.access_token || fallback || null;
+}
+
+async function ensureBusinessId(
+  db: D1Database,
+  userId: string,
+  config: { meta_business_id: string | null } | null,
+  accessToken: string
+): Promise<string | null> {
+  if (config?.meta_business_id) return config.meta_business_id;
+
+  const userInfo = await getUserInfo(accessToken);
+  const businesses = await getUserBusinesses(userInfo.id, accessToken);
+  if (businesses.length === 0) return null;
+
+  const businessId = businesses[0].id;
+  if (config) {
+    await db.prepare(
+      "UPDATE user_shop_config SET meta_business_id = ?, updated_at = datetime('now') WHERE user_id = ?"
+    ).bind(businessId, userId).run();
+  } else {
+    await db.prepare(
+      'INSERT INTO user_shop_config (id, user_id, meta_business_id) VALUES (?, ?, ?)'
+    ).bind(crypto.randomUUID(), userId, businessId).run();
+  }
+  return businessId;
+}
+
 async function syncProductToMeta(
   db: D1Database,
   userId: string,
-  product: { id: string; name: string; price: number; quantity: number; category?: string; description?: string; attributes?: Record<string, string>; image_url?: string; meta_product_id?: string | null; meta_catalog_id?: string | null }
+  product: {
+    id: string; name: string; price: number; quantity: number; category?: string; description?: string;
+    attributes?: Record<string, string>; image_url?: string; product_url?: string; meta_product_id?: string | null; meta_catalog_id?: string | null;
+    sale_price?: number | null; sale_price_start?: string | null; sale_price_end?: string | null;
+  }
 ): Promise<{ meta_product_id: string; meta_catalog_id: string } | null> {
   try {
     const config = await getShopConfig(db, userId);
@@ -48,19 +84,35 @@ async function syncProductToMeta(
     }
 
     const catalogId = product.meta_catalog_id || config.meta_catalog_id;
+
+    // Backfill product_url from the existing FB catalog item (e.g. set via Commerce Manager)
+    // so sync doesn't overwrite a real link with the placeholder.
+    if (!product.product_url) {
+      try {
+        const catalogUrls = await getCatalogProductUrls(catalogId, accessToken);
+        const existingUrl = catalogUrls[product.id];
+        if (existingUrl) {
+          product.product_url = existingUrl;
+          await db.prepare(
+            'UPDATE products SET product_url = ? WHERE id = ? AND user_id = ?'
+          ).bind(existingUrl, product.id, userId).run();
+        }
+      } catch (e) {
+        console.log('[Sync] Could not backfill product_url from catalog:', e instanceof Error ? e.message : e);
+      }
+    }
+
     const metaProduct = buildMetaProduct(product);
 
     console.log(`[Sync] Syncing product ${product.name} to catalog ${catalogId}`);
 
-    if (product.meta_product_id) {
-      // Update existing product in Meta
-      await metaUpdateProduct(product.meta_product_id, metaProduct, accessToken);
-      return { meta_product_id: product.meta_product_id, meta_catalog_id: catalogId };
-    } else {
-      // Add new product to Meta
-      const metaProductId = await addProductToCatalog(catalogId, metaProduct, accessToken);
-      return { meta_product_id: metaProductId, meta_catalog_id: catalogId };
+    // items_batch UPDATE is an upsert: it creates new items and updates existing ones.
+    // The retailer id (our product id) identifies the item in the catalog.
+    const handle = await addProductToCatalog(catalogId, metaProduct, accessToken);
+    if (!handle) {
+      throw new Error('No batch handle returned from Meta API');
     }
+    return { meta_product_id: product.id, meta_catalog_id: catalogId };
   } catch (err) {
     const errorMsg = err instanceof MetaCommerceError
       ? `[${err.type} code=${err.code}] ${err.message}`
@@ -253,6 +305,316 @@ app.get('/catalog/setup', async (c) => {
   });
 });
 
+// ─── Multi-Catalog ─────────────────────────────────
+
+// GET /products/catalog/list - List Meta catalogs for the user's business
+app.get('/catalog/list', async (c) => {
+  const userId = c.get('userId');
+  if (!userId) return c.json({ success: false, error: 'Unauthorized' }, 401);
+
+  const config = await getShopConfig(c.env.DB, userId);
+  const accessToken = await getFacebookToken(c.env.DB, userId, config?.page_access_token);
+  if (!accessToken) {
+    return c.json({ success: false, error: 'Facebook account not connected. Please connect Meta first in Setup.' }, 400);
+  }
+
+  try {
+    const businessId = await ensureBusinessId(c.env.DB, userId, config, accessToken);
+    if (!businessId) {
+      return c.json({
+        success: false,
+        error: 'No Meta Business Account found. Please create a Business Account in Meta Business Suite first.',
+      }, 400);
+    }
+
+    const catalogs = await getCatalogs(businessId, accessToken);
+    const activeCatalogId = config?.meta_catalog_id || null;
+
+    return c.json({
+      success: true,
+      catalogs: catalogs.map((cat) => ({
+        id: cat.id,
+        name: cat.name,
+        product_count: cat.product_count ?? 0,
+        is_active: cat.id === activeCatalogId,
+      })),
+    });
+  } catch (err) {
+    const msg = err instanceof MetaCommerceError ? err.message : err instanceof Error ? err.message : 'Failed to list catalogs';
+    return c.json({ success: false, error: msg }, 500);
+  }
+});
+
+// POST /products/catalog/create - Create a new Meta catalog
+app.post('/catalog/create', async (c) => {
+  const userId = c.get('userId');
+  if (!userId) return c.json({ success: false, error: 'Unauthorized' }, 401);
+
+  const body = await c.req.json() as { name?: string; set_active?: boolean };
+  if (!body.name) {
+    return c.json({ success: false, error: 'name is required' }, 400);
+  }
+
+  const config = await getShopConfig(c.env.DB, userId);
+  const accessToken = await getFacebookToken(c.env.DB, userId, config?.page_access_token);
+  if (!accessToken) {
+    return c.json({ success: false, error: 'Facebook account not connected. Please connect Meta first in Setup.' }, 400);
+  }
+
+  try {
+    const businessId = await ensureBusinessId(c.env.DB, userId, config, accessToken);
+    if (!businessId) {
+      return c.json({
+        success: false,
+        error: 'No Meta Business Account found. Please create a Business Account in Meta Business Suite first.',
+      }, 400);
+    }
+
+    const catalogId = await createCatalog(businessId, body.name, accessToken);
+
+    if (body.set_active) {
+      const existing = await getShopConfig(c.env.DB, userId);
+      if (existing) {
+        await c.env.DB.prepare(
+          "UPDATE user_shop_config SET meta_catalog_id = ?, updated_at = datetime('now') WHERE user_id = ?"
+        ).bind(catalogId, userId).run();
+      } else {
+        await c.env.DB.prepare(
+          'INSERT INTO user_shop_config (id, user_id, meta_business_id, meta_catalog_id) VALUES (?, ?, ?, ?)'
+        ).bind(crypto.randomUUID(), userId, businessId, catalogId).run();
+      }
+    }
+
+    return c.json({ success: true, catalog_id: catalogId, name: body.name });
+  } catch (err) {
+    const msg = err instanceof MetaCommerceError ? err.message : err instanceof Error ? err.message : 'Failed to create catalog';
+    return c.json({ success: false, error: msg }, 500);
+  }
+});
+
+// POST /products/catalog/select - Set active Meta catalog
+app.post('/catalog/select', async (c) => {
+  const userId = c.get('userId');
+  if (!userId) return c.json({ success: false, error: 'Unauthorized' }, 401);
+
+  const body = await c.req.json() as { catalog_id?: string };
+  if (!body.catalog_id) {
+    return c.json({ success: false, error: 'catalog_id is required' }, 400);
+  }
+
+  const existing = await getShopConfig(c.env.DB, userId);
+  if (existing) {
+    await c.env.DB.prepare(
+      "UPDATE user_shop_config SET meta_catalog_id = ?, updated_at = datetime('now') WHERE user_id = ?"
+    ).bind(body.catalog_id, userId).run();
+  } else {
+    await c.env.DB.prepare(
+      'INSERT INTO user_shop_config (id, user_id, meta_catalog_id) VALUES (?, ?, ?)'
+    ).bind(crypto.randomUUID(), userId, body.catalog_id).run();
+  }
+
+  return c.json({ success: true, meta_catalog_id: body.catalog_id });
+});
+
+// ─── Meta Product Sets ─────────────────────────────
+
+// GET /products/sets - List product sets on active catalog
+app.get('/sets', async (c) => {
+  const userId = c.get('userId');
+  if (!userId) return c.json({ success: false, error: 'Unauthorized' }, 401);
+
+  const config = await getShopConfig(c.env.DB, userId);
+  if (!config?.meta_catalog_id) {
+    return c.json({ success: false, error: 'Shop catalog not configured. Call POST /products/catalog/setup first.' }, 400);
+  }
+
+  const accessToken = await getFacebookToken(c.env.DB, userId, config.page_access_token);
+  if (!accessToken) {
+    return c.json({ success: false, error: 'No access token available' }, 400);
+  }
+
+  try {
+    const sets = await getProductSets(config.meta_catalog_id, accessToken);
+    return c.json({
+      success: true,
+      sets: sets.map((s) => ({
+        id: s.id,
+        name: s.name,
+        product_count: s.product_count ?? 0,
+      })),
+    });
+  } catch (err) {
+    const msg = err instanceof MetaCommerceError ? err.message : err instanceof Error ? err.message : 'Failed to list product sets';
+    return c.json({ success: false, error: msg }, 500);
+  }
+});
+
+// POST /products/sets - Create product set from product retailer ids
+app.post('/sets', async (c) => {
+  const userId = c.get('userId');
+  if (!userId) return c.json({ success: false, error: 'Unauthorized' }, 401);
+
+  const body = await c.req.json() as { name?: string; product_ids?: string[] };
+  if (!body.name || !Array.isArray(body.product_ids) || body.product_ids.length === 0) {
+    return c.json({ success: false, error: 'name and product_ids are required' }, 400);
+  }
+
+  const config = await getShopConfig(c.env.DB, userId);
+  if (!config?.meta_catalog_id) {
+    return c.json({ success: false, error: 'Shop catalog not configured. Call POST /products/catalog/setup first.' }, 400);
+  }
+
+  const accessToken = await getFacebookToken(c.env.DB, userId, config.page_access_token);
+  if (!accessToken) {
+    return c.json({ success: false, error: 'No access token available' }, 400);
+  }
+
+  try {
+    const setId = await createProductSet(config.meta_catalog_id, body.name, body.product_ids, accessToken);
+    return c.json({ success: true, set_id: setId, name: body.name });
+  } catch (err) {
+    const msg = err instanceof MetaCommerceError ? err.message : err instanceof Error ? err.message : 'Failed to create product set';
+    return c.json({ success: false, error: msg }, 500);
+  }
+});
+
+// DELETE /products/sets/:id - Delete a product set
+app.delete('/sets/:id', async (c) => {
+  const userId = c.get('userId');
+  if (!userId) return c.json({ success: false, error: 'Unauthorized' }, 401);
+
+  const setId = c.req.param('id');
+  const config = await getShopConfig(c.env.DB, userId);
+  const accessToken = await getFacebookToken(c.env.DB, userId, config?.page_access_token);
+  if (!accessToken) {
+    return c.json({ success: false, error: 'No access token available' }, 400);
+  }
+
+  try {
+    await deleteProductSet(setId, accessToken);
+    return c.json({ success: true });
+  } catch (err) {
+    const msg = err instanceof MetaCommerceError ? err.message : err instanceof Error ? err.message : 'Failed to delete product set';
+    return c.json({ success: false, error: msg }, 500);
+  }
+});
+
+// ─── Offers (sale price) ───────────────────────────
+
+// POST /products/offers - Set or clear sale prices on products
+app.post('/offers', async (c) => {
+  const userId = c.get('userId');
+  if (!userId) return c.json({ success: false, error: 'Unauthorized' }, 401);
+
+  const body = await c.req.json() as {
+    product_ids?: string[];
+    sale_price?: number;
+    discount_percent?: number;
+    start_date?: string;
+    end_date?: string;
+    clear?: boolean;
+  };
+
+  if (!Array.isArray(body.product_ids) || body.product_ids.length === 0) {
+    return c.json({ success: false, error: 'product_ids is required' }, 400);
+  }
+
+  const placeholders = body.product_ids.map(() => '?').join(',');
+  const { results } = await c.env.DB.prepare(
+    `SELECT id, price FROM products WHERE user_id = ? AND id IN (${placeholders})`
+  ).bind(userId, ...body.product_ids).all();
+
+  let updated = 0;
+  for (const row of results) {
+    if (body.clear) {
+      await c.env.DB.prepare(
+        "UPDATE products SET sale_price = NULL, sale_price_start = NULL, sale_price_end = NULL, sync_status = 'not_synced' WHERE id = ? AND user_id = ?"
+      ).bind(row.id, userId).run();
+    } else {
+      let salePrice: number | null = null;
+      if (body.sale_price != null) {
+        salePrice = Math.round(body.sale_price * 100) / 100;
+      } else if (body.discount_percent != null) {
+        const price = row.price as number;
+        salePrice = Math.round(price * (1 - body.discount_percent / 100) * 100) / 100;
+      }
+
+      await c.env.DB.prepare(
+        "UPDATE products SET sale_price = ?, sale_price_start = ?, sale_price_end = ?, sync_status = 'not_synced' WHERE id = ? AND user_id = ?"
+      ).bind(
+        salePrice,
+        body.start_date || null,
+        body.end_date || null,
+        row.id,
+        userId
+      ).run();
+    }
+    updated++;
+  }
+
+  return c.json({ success: true, updated });
+});
+
+// ─── Bulk Edit ─────────────────────────────────────
+
+// POST /products/bulk-edit - Bulk update product fields
+app.post('/bulk-edit', async (c) => {
+  const userId = c.get('userId');
+  if (!userId) return c.json({ success: false, error: 'Unauthorized' }, 401);
+
+  const body = await c.req.json() as {
+    product_ids?: string[];
+    price?: number;
+    price_change_percent?: number;
+    quantity?: number;
+    category?: string;
+  };
+
+  if (!Array.isArray(body.product_ids) || body.product_ids.length === 0) {
+    return c.json({ success: false, error: 'product_ids is required' }, 400);
+  }
+
+  const placeholders = body.product_ids.map(() => '?').join(',');
+  const { results } = await c.env.DB.prepare(
+    `SELECT id, price FROM products WHERE user_id = ? AND id IN (${placeholders})`
+  ).bind(userId, ...body.product_ids).all();
+
+  let updated = 0;
+  for (const row of results) {
+    let newPrice: number | null = null;
+    if (body.price != null) {
+      newPrice = Math.round(body.price * 100) / 100;
+    } else if (body.price_change_percent != null) {
+      const price = row.price as number;
+      newPrice = Math.round(price * (1 + body.price_change_percent / 100) * 100) / 100;
+    }
+
+    const sets: string[] = ["sync_status = 'not_synced'"];
+    const params: any[] = [];
+
+    if (newPrice != null) {
+      sets.push('price = ?');
+      params.push(newPrice);
+    }
+    if (body.quantity != null) {
+      sets.push('quantity = ?');
+      params.push(body.quantity);
+    }
+    if (body.category != null) {
+      sets.push('category = ?');
+      params.push(body.category);
+    }
+
+    params.push(row.id, userId);
+    await c.env.DB.prepare(
+      `UPDATE products SET ${sets.join(', ')} WHERE id = ? AND user_id = ?`
+    ).bind(...params).run();
+    updated++;
+  }
+
+  return c.json({ success: true, updated });
+});
+
 // ─── Product Sync ──────────────────────────────────
 
 // POST /products/sync - Sync all pending/failed products
@@ -270,7 +632,7 @@ app.post('/sync', async (c) => {
 
     // Get ALL products that need syncing
     const { results } = await c.env.DB.prepare(
-      "SELECT id, name, price, quantity, category, description, attributes, image_url, meta_product_id, meta_catalog_id, sync_status FROM products WHERE user_id = ? AND (sync_status = 'not_synced' OR sync_status = 'failed' OR sync_status IS NULL)"
+      "SELECT id, name, price, quantity, category, description, attributes, image_url, product_url, meta_product_id, meta_catalog_id, sync_status, sale_price, sale_price_start, sale_price_end FROM products WHERE user_id = ? AND (sync_status = 'not_synced' OR sync_status = 'failed' OR sync_status IS NULL)"
     ).bind(userId).all();
 
     if (results.length === 0) {
@@ -293,8 +655,12 @@ app.post('/sync', async (c) => {
         description: (row.description as string) || undefined,
         attributes: row.attributes ? JSON.parse(row.attributes as string) : undefined,
         image_url: (row.image_url as string) || undefined,
+        product_url: (row.product_url as string) || undefined,
         meta_product_id: row.meta_product_id as string | null,
         meta_catalog_id: row.meta_catalog_id as string | null,
+        sale_price: row.sale_price as number | null,
+        sale_price_start: row.sale_price_start as string | null,
+        sale_price_end: row.sale_price_end as string | null,
       };
 
       // Update status to pending
@@ -354,7 +720,7 @@ app.post('/sync/batch', async (c) => {
     console.log(`[SyncBatch] Config: catalog=${config.meta_catalog_id}, batch_size=${batchSize}`);
 
     // Get products to sync - either specific IDs or all pending/failed
-    let query = 'SELECT id, name, price, quantity, category, description, attributes, image_url, meta_product_id, meta_catalog_id, sync_status FROM products WHERE user_id = ?';
+    let query = 'SELECT id, name, price, quantity, category, description, attributes, image_url, product_url, meta_product_id, meta_catalog_id, sync_status, sale_price, sale_price_start, sale_price_end FROM products WHERE user_id = ?';
     const params: any[] = [userId];
 
     if (body.product_ids && body.product_ids.length > 0) {
@@ -394,17 +760,27 @@ app.post('/sync/batch', async (c) => {
 
     const catalogId = config.meta_catalog_id;
 
-    // Separate products into new (need items_batch) and existing (need individual update)
-    const newProducts: typeof results = [];
-    const updateProducts: typeof results = [];
-
-    for (const row of results) {
-      if (row.meta_product_id) {
-        updateProducts.push(row);
-      } else {
-        newProducts.push(row);
+    // Backfill missing product_urls from the existing FB catalog items so sync
+    // doesn't overwrite real links with the placeholder.
+    if (results.some((row) => !row.product_url)) {
+      try {
+        const catalogUrls = await getCatalogProductUrls(catalogId, accessToken);
+        for (const row of results) {
+          if (!row.product_url && catalogUrls[row.id as string]) {
+            row.product_url = catalogUrls[row.id as string];
+            await c.env.DB.prepare(
+              'UPDATE products SET product_url = ? WHERE id = ? AND user_id = ?'
+            ).bind(row.product_url, row.id, userId).run();
+          }
+        }
+      } catch (e) {
+        console.log('[SyncBatch] Could not backfill product_urls from catalog:', e instanceof Error ? e.message : e);
       }
     }
+
+    // items_batch UPDATE is an upsert: it creates new items and updates existing ones,
+    // so all products go through the same batch call.
+    const newProducts: typeof results = results;
 
     let totalSynced = 0;
     let totalFailed = 0;
@@ -422,31 +798,73 @@ app.post('/sync/batch', async (c) => {
         description: (row.description as string) || undefined,
         attributes: row.attributes ? JSON.parse(row.attributes as string) : undefined,
         image_url: (row.image_url as string) || undefined,
+        product_url: (row.product_url as string) || undefined,
+        sale_price: row.sale_price as number | null,
+        sale_price_start: row.sale_price_start as string | null,
+        sale_price_end: row.sale_price_end as string | null,
       }));
 
       try {
-        const batchResults = await retryWithBackoff(
+        // Submit batch to Meta (returns a handle for async processing)
+        const batchSubmit = await retryWithBackoff(
           () => addProductsBatchToCatalog(catalogId, metaProducts, accessToken),
-          2,
-          1000
+          5,  // More retries for rate limits
+          2000
         );
 
-        // Process results and update database
-        for (const result of batchResults) {
-          if (result.success) {
-            await c.env.DB.prepare(
-              "UPDATE products SET sync_status = 'synced', meta_product_id = ?, meta_catalog_id = ?, last_synced_at = datetime('now'), sync_error = NULL WHERE id = ? AND user_id = ?"
-            ).bind(result.meta_product_id, catalogId, result.product_id, userId).run();
-            totalSynced++;
-          } else {
-            const errorMsg = result.error || 'Batch sync failed';
-            await c.env.DB.prepare(
-              "UPDATE products SET sync_status = 'failed', sync_error = ? WHERE id = ? AND user_id = ?"
-            ).bind(errorMsg, result.product_id, userId).run();
-            totalFailed++;
-            errors.push(`${result.product_id}: ${errorMsg}`);
+        console.log(`[SyncBatch] Batch submitted, handle: ${batchSubmit.handle}, products: ${batchSubmit.total_products}`);
+
+        if (!batchSubmit.handle) {
+          throw new Error('No batch handle returned from Meta API');
+        }
+
+        // Poll batch status until completed (items_batch is async)
+        let batchStatus = null;
+        for (let attempt = 0; attempt < 10; attempt++) {
+          await new Promise((r) => setTimeout(r, 2000)); // Wait 2s between polls
+          batchStatus = await checkBatchRequestStatus(catalogId, batchSubmit.handle, accessToken);
+          console.log(`[SyncBatch] Poll ${attempt + 1}: status=${batchStatus.status}, errors=${batchStatus.errors_total_count}`);
+
+          if (batchStatus.status === 'FINISHED' || batchStatus.status === 'COMPLETED' || batchStatus.status === 'FAILED' || batchStatus.status === 'FATAL') {
+            break;
           }
         }
+
+        if (!batchStatus) {
+          throw new Error('Failed to get batch status after polling');
+        }
+
+        if (batchStatus.status === 'FAILED' || batchStatus.status === 'FATAL') {
+          throw new Error(`Batch processing failed: ${batchStatus.errors_total_count} errors`);
+        }
+
+        // Process results based on batch status
+        const invalidIds = new Set(batchStatus.ids_of_invalid_requests);
+        const validationErrors = batchSubmit.validation_errors;
+
+        for (const row of newProducts) {
+          const rowId = row.id as string;
+          if (invalidIds.has(rowId) || validationErrors[rowId]) {
+            // This product failed validation
+            const valErr = validationErrors[rowId] || 'Failed Meta validation';
+            await c.env.DB.prepare(
+              "UPDATE products SET sync_status = 'failed', sync_error = ? WHERE id = ? AND user_id = ?"
+            ).bind(valErr, rowId, userId).run();
+            totalFailed++;
+            errors.push(`${row.name}: ${valErr}`);
+          } else {
+            // Product was accepted by Meta
+            await c.env.DB.prepare(
+              "UPDATE products SET sync_status = 'synced', meta_product_id = ?, meta_catalog_id = ?, last_synced_at = datetime('now'), sync_error = NULL WHERE id = ? AND user_id = ?"
+            ).bind(row.id as string, catalogId, row.id as string, userId).run();
+            totalSynced++;
+          }
+        }
+
+        if (batchStatus.errors_total_count > 0) {
+          console.log(`[SyncBatch] Batch completed with ${batchStatus.errors_total_count} errors, ${batchStatus.ids_of_invalid_requests.length} invalid IDs`);
+        }
+
       } catch (err) {
         const errorMsg = err instanceof MetaCommerceError
           ? `[${err.type} code=${err.code}] ${err.message}`
@@ -471,49 +889,6 @@ app.post('/sync/batch', async (c) => {
       }
     }
 
-    // Update existing products (individual calls - can't batch updates)
-    if (!rateLimited) {
-      for (const row of updateProducts) {
-        try {
-          const product = {
-            id: row.id as string,
-            name: row.name as string,
-            price: row.price as number,
-            quantity: row.quantity as number,
-            category: (row.category as string) || undefined,
-            description: (row.description as string) || undefined,
-            attributes: row.attributes ? JSON.parse(row.attributes as string) : undefined,
-            image_url: (row.image_url as string) || undefined,
-          };
-          const metaProduct = buildMetaProduct(product);
-          await retryWithBackoff(
-            () => metaUpdateProduct(row.meta_product_id as string, metaProduct, accessToken),
-            2,
-            500
-          );
-          await c.env.DB.prepare(
-            "UPDATE products SET sync_status = 'synced', last_synced_at = datetime('now'), sync_error = NULL WHERE id = ? AND user_id = ?"
-          ).bind(row.id as string, userId).run();
-          totalSynced++;
-        } catch (err) {
-          const errorMsg = err instanceof MetaCommerceError
-            ? `[${err.type} code=${err.code}] ${err.message}`
-            : err instanceof Error ? err.message : 'Unknown error';
-          await c.env.DB.prepare(
-            "UPDATE products SET sync_status = 'failed', sync_error = ? WHERE id = ? AND user_id = ?"
-          ).bind(errorMsg, row.id as string, userId).run();
-          totalFailed++;
-          errors.push(`${row.name}: ${errorMsg}`);
-        }
-      }
-    } else {
-      // Mark remaining update products as not_synced for next attempt
-      for (const row of updateProducts) {
-        await c.env.DB.prepare(
-          "UPDATE products SET sync_status = 'not_synced' WHERE id = ? AND user_id = ?"
-        ).bind(row.id as string, userId).run();
-      }
-    }
 
     // Check remaining unsynced products
     const { results: remainingResults } = await c.env.DB.prepare(
@@ -545,7 +920,7 @@ app.post('/:id/sync', async (c) => {
 
   const id = c.req.param('id');
   const row = await c.env.DB.prepare(
-    'SELECT id, name, price, quantity, category, description, attributes, image_url, meta_product_id, meta_catalog_id FROM products WHERE id = ? AND user_id = ?'
+    'SELECT id, name, price, quantity, category, description, attributes, image_url, product_url, meta_product_id, meta_catalog_id, sale_price, sale_price_start, sale_price_end FROM products WHERE id = ? AND user_id = ?'
   ).bind(id, userId).first();
 
   if (!row) return c.json({ success: false, error: 'Product not found' }, 404);
@@ -564,8 +939,12 @@ app.post('/:id/sync', async (c) => {
     description: (row.description as string) || undefined,
     attributes: row.attributes ? JSON.parse(row.attributes as string) : undefined,
     image_url: (row.image_url as string) || undefined,
+    product_url: (row.product_url as string) || undefined,
     meta_product_id: row.meta_product_id as string | null,
     meta_catalog_id: row.meta_catalog_id as string | null,
+    sale_price: row.sale_price as number | null,
+    sale_price_start: row.sale_price_start as string | null,
+    sale_price_end: row.sale_price_end as string | null,
   };
 
   const result = await syncProductToMeta(c.env.DB, userId, product);
@@ -593,7 +972,7 @@ app.get('/', async (c) => {
   if (!userId) return c.json({ success: false, error: 'Unauthorized' }, 401);
 
   const { results } = await c.env.DB.prepare(
-    'SELECT id, name, price, quantity, category, description, attributes, image_url, meta_catalog_id, meta_product_id, sync_status, last_synced_at, sync_error, created_at FROM products WHERE user_id = ? ORDER BY created_at DESC'
+    'SELECT id, name, price, quantity, category, description, attributes, image_url, product_url, meta_catalog_id, meta_product_id, sync_status, last_synced_at, sync_error, created_at, sale_price, sale_price_start, sale_price_end FROM products WHERE user_id = ? ORDER BY created_at DESC'
   ).bind(userId).all();
 
   const products = results.map((row: any) => ({
@@ -605,12 +984,16 @@ app.get('/', async (c) => {
     description: row.description || '',
     attributes: row.attributes ? JSON.parse(row.attributes) : {},
     image_url: row.image_url || '',
+    product_url: row.product_url || '',
     meta_catalog_id: row.meta_catalog_id,
     meta_product_id: row.meta_product_id,
     sync_status: row.sync_status || 'not_synced',
     last_synced_at: row.last_synced_at,
     sync_error: row.sync_error,
     created_at: row.created_at,
+    sale_price: row.sale_price ?? null,
+    sale_price_start: row.sale_price_start ?? null,
+    sale_price_end: row.sale_price_end ?? null,
   }));
 
   return c.json({ success: true, data: products });
@@ -636,7 +1019,7 @@ app.get('/search', async (c) => {
   const q = c.req.query('q') || '';
   const category = c.req.query('category');
 
-  let query = 'SELECT id, name, price, quantity, category, description, attributes, image_url, meta_catalog_id, meta_product_id, sync_status, last_synced_at, sync_error, created_at FROM products WHERE user_id = ?';
+  let query = 'SELECT id, name, price, quantity, category, description, attributes, image_url, product_url, meta_catalog_id, meta_product_id, sync_status, last_synced_at, sync_error, created_at FROM products WHERE user_id = ?';
   const params: any[] = [userId];
 
   if (q) {
@@ -663,6 +1046,7 @@ app.get('/search', async (c) => {
     description: row.description || '',
     attributes: row.attributes ? JSON.parse(row.attributes) : {},
     image_url: row.image_url || '',
+    product_url: row.product_url || '',
     meta_catalog_id: row.meta_catalog_id,
     meta_product_id: row.meta_product_id,
     sync_status: row.sync_status || 'not_synced',
@@ -681,7 +1065,7 @@ app.get('/:id', async (c) => {
 
   const id = c.req.param('id');
   const row = await c.env.DB.prepare(
-    'SELECT id, name, price, quantity, category, description, attributes, image_url, meta_catalog_id, meta_product_id, sync_status, last_synced_at, sync_error, created_at FROM products WHERE id = ? AND user_id = ?'
+    'SELECT id, name, price, quantity, category, description, attributes, image_url, product_url, meta_catalog_id, meta_product_id, sync_status, last_synced_at, sync_error, created_at FROM products WHERE id = ? AND user_id = ?'
   ).bind(id, userId).first();
 
   if (!row) return c.json({ success: false, error: 'Product not found' }, 404);
@@ -697,6 +1081,7 @@ app.get('/:id', async (c) => {
       description: row.description || '',
       attributes: row.attributes ? JSON.parse(row.attributes as string) : {},
       image_url: row.image_url || '',
+      product_url: row.product_url || '',
       meta_catalog_id: row.meta_catalog_id,
       meta_product_id: row.meta_product_id,
       sync_status: row.sync_status || 'not_synced',
@@ -721,6 +1106,7 @@ app.put('/', async (c) => {
     description?: string;
     attributes?: Record<string, string>;
     image_url?: string;
+    product_url?: string;
   }> };
 
   if (!Array.isArray(products)) {
@@ -736,10 +1122,10 @@ app.put('/', async (c) => {
     const id = p.id || crypto.randomUUID();
     stmts.push(
       c.env.DB.prepare(
-        'INSERT INTO products (id, user_id, name, price, quantity, category, description, attributes, image_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        'INSERT INTO products (id, user_id, name, price, quantity, category, description, attributes, image_url, product_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
       ).bind(
         id, userId, p.name, p.price, p.quantity || 0, p.category || '',
-        p.description || '', JSON.stringify(p.attributes || {}), p.image_url || ''
+        p.description || '', JSON.stringify(p.attributes || {}), p.image_url || '', p.product_url || null
       )
     );
   }
@@ -764,6 +1150,7 @@ app.post('/', async (c) => {
     description?: string;
     attributes?: Record<string, string>;
     image_url?: string;
+    product_url?: string;
   };
 
   if (!body.name) return c.json({ success: false, error: 'name is required' }, 400);
@@ -771,17 +1158,17 @@ app.post('/', async (c) => {
 
   const id = crypto.randomUUID();
   await c.env.DB.prepare(
-    'INSERT INTO products (id, user_id, name, price, quantity, category, description, attributes, image_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    'INSERT INTO products (id, user_id, name, price, quantity, category, description, attributes, image_url, product_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
   ).bind(
     id, userId, body.name, body.price, body.quantity || 0, body.category || '',
-    body.description || '', JSON.stringify(body.attributes || {}), body.image_url || ''
+    body.description || '', JSON.stringify(body.attributes || {}), body.image_url || '', body.product_url || null
   ).run();
 
   // Auto-sync to Meta if catalog is configured
   const syncResult = await syncProductToMeta(c.env.DB, userId, {
     id, name: body.name, price: body.price, quantity: body.quantity || 0,
     category: body.category, description: body.description,
-    attributes: body.attributes, image_url: body.image_url,
+    attributes: body.attributes, image_url: body.image_url, product_url: body.product_url,
   });
 
   if (syncResult) {
@@ -807,10 +1194,11 @@ app.put('/:id', async (c) => {
     description?: string;
     attributes?: Record<string, string>;
     image_url?: string;
+    product_url?: string;
   };
 
   const existing = await c.env.DB.prepare(
-    'SELECT id, name, price, quantity, category, description, attributes, image_url, meta_product_id, meta_catalog_id FROM products WHERE id = ? AND user_id = ?'
+    'SELECT id, name, price, quantity, category, description, attributes, image_url, product_url, meta_product_id, meta_catalog_id, sale_price, sale_price_start, sale_price_end FROM products WHERE id = ? AND user_id = ?'
   ).bind(id, userId).first() as any;
   if (!existing) return c.json({ success: false, error: 'Product not found' }, 404);
 
@@ -824,11 +1212,12 @@ app.put('/:id', async (c) => {
   if (body.description !== undefined) { updates.push('description = ?'); values.push(body.description); }
   if (body.attributes !== undefined) { updates.push('attributes = ?'); values.push(JSON.stringify(body.attributes)); }
   if (body.image_url !== undefined) { updates.push('image_url = ?'); values.push(body.image_url); }
+  if (body.product_url !== undefined) { updates.push('product_url = ?'); values.push(body.product_url); }
 
   if (updates.length === 0) return c.json({ success: false, error: 'No fields to update' }, 400);
 
   // Mark as pending sync if relevant fields changed
-  const syncFieldsChanged = body.name !== undefined || body.price !== undefined || body.image_url !== undefined || body.description !== undefined;
+  const syncFieldsChanged = body.name !== undefined || body.price !== undefined || body.image_url !== undefined || body.description !== undefined || body.product_url !== undefined;
   if (syncFieldsChanged && existing.meta_product_id) {
     updates.push("sync_status = 'pending'");
   }
@@ -844,7 +1233,11 @@ app.put('/:id', async (c) => {
       description: body.description ?? existing.description,
       attributes: body.attributes ?? (existing.attributes ? JSON.parse(existing.attributes) : undefined),
       image_url: body.image_url ?? existing.image_url,
+      product_url: body.product_url ?? existing.product_url,
       meta_product_id: existing.meta_product_id, meta_catalog_id: existing.meta_catalog_id,
+      sale_price: existing.sale_price as number | null,
+      sale_price_start: existing.sale_price_start as string | null,
+      sale_price_end: existing.sale_price_end as string | null,
     };
 
     const syncResult = await syncProductToMeta(c.env.DB, userId, updatedProduct);
@@ -902,6 +1295,7 @@ app.post('/bulk', async (c) => {
     description?: string;
     attributes?: Record<string, string>;
     image_url?: string;
+    product_url?: string;
   }> };
 
   if (!Array.isArray(products) || products.length === 0) {
@@ -913,10 +1307,10 @@ app.post('/bulk', async (c) => {
     const id = crypto.randomUUID();
     stmts.push(
       c.env.DB.prepare(
-        'INSERT INTO products (id, user_id, name, price, quantity, category, description, attributes, image_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        'INSERT INTO products (id, user_id, name, price, quantity, category, description, attributes, image_url, product_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
       ).bind(
         id, userId, p.name, p.price, p.quantity || 0, p.category || '',
-        p.description || '', JSON.stringify(p.attributes || {}), p.image_url || ''
+        p.description || '', JSON.stringify(p.attributes || {}), p.image_url || '', p.product_url || null
       )
     );
   }
