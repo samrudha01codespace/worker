@@ -1,5 +1,29 @@
 const META_BASE = 'https://graph.facebook.com/v25.0';
 
+// ─── Retry Helper ──────────────────────────────────
+
+export async function retryWithBackoff<T>(
+  fn: () => Promise<T>,
+  maxRetries = 2,
+  baseDelayMs = 500
+): Promise<T> {
+  let lastError: Error | null = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+      if (attempt < maxRetries) {
+        const delay = isRateLimitError(err)
+          ? Math.min(baseDelayMs * Math.pow(3, attempt), 60000) // Longer backoff for rate limits
+          : baseDelayMs * Math.pow(2, attempt);
+        await new Promise((r) => setTimeout(r, delay));
+      }
+    }
+  }
+  throw lastError;
+}
+
 // ─── Meta API Error ────────────────────────────────
 
 export interface MetaErrorDetail {
@@ -67,16 +91,18 @@ async function metaGet(url: string, accessToken: string): Promise<unknown> {
 
 async function metaPost(url: string, body: Record<string, unknown>, accessToken: string): Promise<unknown> {
   const sep = url.includes('?') ? '&' : '?';
+  console.log(`[MetaAPI] POST ${url.split('?')[0]}`);
   const res = await fetch(`${url}${sep}access_token=${accessToken}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
+  const text = await res.text();
   if (!res.ok) {
-    const text = await res.text();
+    console.error(`[MetaAPI] Error ${res.status}: ${text.substring(0, 500)}`);
     throw parseMetaError(text, res.status);
   }
-  return res.json();
+  return JSON.parse(text);
 }
 
 async function metaDelete(url: string, accessToken: string): Promise<unknown> {
@@ -92,12 +118,20 @@ async function metaDelete(url: string, accessToken: string): Promise<unknown> {
 // ─── Catalog Management ────────────────────────────
 
 export async function createCatalog(businessId: string, name: string, accessToken: string): Promise<string> {
-  const data = await metaPost(`${META_BASE}/${businessId}/product_catalogs`, { name, vertical: 'COMMERCE' }, accessToken) as Record<string, unknown>;
+  const data = await metaPost(`${META_BASE}/${businessId}/owned_product_catalogs`, { name, vertical: 'COMMERCE' }, accessToken) as Record<string, unknown>;
   return data.id as string;
 }
 
-export async function getCatalogs(businessId: string, accessToken: string): Promise<unknown> {
-  return metaGet(`${META_BASE}/${businessId}/product_catalogs?fields=id,name,vertical,product_count`, accessToken);
+export interface MetaCatalog {
+  id: string;
+  name: string;
+  vertical?: string;
+  product_count?: number;
+}
+
+export async function getCatalogs(businessId: string, accessToken: string): Promise<MetaCatalog[]> {
+  const data = await metaGet(`${META_BASE}/${businessId}/owned_product_catalogs?fields=id,name,vertical,product_count`, accessToken) as Record<string, unknown>;
+  return (data.data as MetaCatalog[]) || [];
 }
 
 // ─── Product Sync ──────────────────────────────────
@@ -117,8 +151,16 @@ export interface MetaProduct {
 }
 
 export async function addProductToCatalog(catalogId: string, product: MetaProduct, accessToken: string): Promise<string> {
-  const data = await metaPost(`${META_BASE}/${catalogId}/products`, { items: [product] }, accessToken) as Record<string, unknown>;
-  // Meta returns { id: "batch-id", handles: ["product-id"] }
+  // Remove 'id' from data — Meta expects it only in retailer_id, not duplicated in the data payload
+  const { id: _id, ...productData } = product;
+  const data = await metaPost(`${META_BASE}/${catalogId}/items_batch`, {
+    item_type: 'PRODUCT_ITEM',
+    requests: [{
+      method: 'UPDATE',
+      retailer_id: _id,
+      data: productData
+    }]
+  }, accessToken) as Record<string, unknown>;
   const handles = data.handles as string[] | undefined;
   if (handles && handles.length > 0) {
     return handles[0];
@@ -126,7 +168,49 @@ export async function addProductToCatalog(catalogId: string, product: MetaProduc
   return data.id as string;
 }
 
+export interface BatchSyncResult {
+  product_id: string;
+  success: boolean;
+  meta_product_id?: string;
+  error?: string;
+}
+
+export async function addProductsBatchToCatalog(
+  catalogId: string,
+  products: MetaProduct[],
+  accessToken: string
+): Promise<BatchSyncResult[]> {
+  if (products.length === 0) return [];
+
+  const requests = products.map((product) => {
+    const { id: _id, ...productData } = product;
+    return {
+      method: 'UPDATE',
+      retailer_id: _id,
+      data: productData,
+    };
+  });
+
+  const data = await metaPost(`${META_BASE}/${catalogId}/items_batch`, {
+    item_type: 'PRODUCT_ITEM',
+    requests,
+  }, accessToken) as Record<string, unknown>;
+
+  const handles = (data.handles as string[]) || [];
+
+  return products.map((product, index) => ({
+    product_id: product.id,
+    success: true,
+    meta_product_id: handles[index] || (data.id as string),
+  }));
+}
+
+export function isRateLimitError(err: unknown): boolean {
+  return err instanceof MetaCommerceError && err.code === 80014;
+}
+
 export async function updateProduct(metaProductId: string, product: Partial<MetaProduct>, accessToken: string): Promise<void> {
+  // Use the product ID to update via batch API
   await metaPost(`${META_BASE}/${metaProductId}`, product as Record<string, unknown>, accessToken);
 }
 
@@ -136,6 +220,47 @@ export async function deleteProduct(metaProductId: string, accessToken: string):
 
 export async function getCatalogProducts(catalogId: string, accessToken: string, limit = 25): Promise<unknown> {
   return metaGet(`${META_BASE}/${catalogId}/products?fields=id,title,description,availability,condition,price,link,image_link,custom_label_0&limit=${limit}`, accessToken);
+}
+
+// ─── Auto-Discovery Helpers ─────────────────────────
+
+export interface MetaUserInfo {
+  id: string;
+  name: string;
+}
+
+export async function getUserInfo(accessToken: string): Promise<MetaUserInfo> {
+  const data = await metaGet(`${META_BASE}/me?fields=id,name`, accessToken) as Record<string, unknown>;
+  return { id: data.id as string, name: data.name as string };
+}
+
+export interface MetaBusiness {
+  id: string;
+  name: string;
+}
+
+export async function getUserBusinesses(userId: string, accessToken: string): Promise<MetaBusiness[]> {
+  const data = await metaGet(`${META_BASE}/${userId}/businesses?fields=id,name`, accessToken) as Record<string, unknown>;
+  return (data.data as MetaBusiness[]) || [];
+}
+
+export interface MetaPage {
+  id: string;
+  name: string;
+  access_token: string;
+  instagram_business_account?: {
+    id: string;
+    name: string;
+    username: string;
+  };
+}
+
+export async function getUserPages(accessToken: string): Promise<MetaPage[]> {
+  const data = await metaGet(
+    `${META_BASE}/me/accounts?fields=id,name,access_token,instagram_business_account{id,name,username}`,
+    accessToken
+  ) as Record<string, unknown>;
+  return (data.data as MetaPage[]) || [];
 }
 
 // ─── Helpers ───────────────────────────────────────
