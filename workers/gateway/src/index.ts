@@ -81,6 +81,16 @@ app.all('/api/v1/products', async (c) => {
   url.pathname = '/products';
   return c.env.PRODUCTS.fetch(forwardWithUser(c, url));
 });
+app.all('/api/v1/products/contacts', async (c) => {
+  const url = new URL(c.req.url);
+  url.pathname = '/contacts';
+  return c.env.PRODUCTS.fetch(forwardWithUser(c, url));
+});
+app.all('/api/v1/products/contacts/*', async (c) => {
+  const url = new URL(c.req.url);
+  url.pathname = url.pathname.replace(/^\/api\/v1\/products\/contacts/, '/contacts');
+  return c.env.PRODUCTS.fetch(forwardWithUser(c, url));
+});
 app.all('/api/v1/products/checkout', async (c) => {
   const url = new URL(c.req.url);
   url.pathname = '/checkout';

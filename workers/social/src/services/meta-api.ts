@@ -448,6 +448,36 @@ export async function igGetMediaInsights(mediaId: string, accessToken: string, m
   return metaFetch(`${META_BASE}/${mediaId}/insights`, { metric, access_token: accessToken });
 }
 
+// ─── Instagram: Shopping & Product Tagging ──────────────
+
+export async function igGetAvailableCatalogs(igUserId: string, accessToken: string) {
+  return metaFetch(`${META_BASE}/${igUserId}/available_catalogs`, {
+    access_token: accessToken,
+  });
+}
+
+export async function igSearchCatalogProducts(igUserId: string, catalogId: string, accessToken: string, query?: string) {
+  const params: Record<string, string> = {
+    catalog_id: catalogId,
+    access_token: accessToken,
+  };
+  if (query) params.q = query;
+  return metaFetch(`${META_BASE}/${igUserId}/catalog_product_search`, params);
+}
+
+export async function igGetProductTags(mediaId: string, accessToken: string) {
+  return metaFetch(`${META_BASE}/${mediaId}/product_tags`, {
+    access_token: accessToken,
+  });
+}
+
+export async function igCheckShoppingEligibility(igUserId: string, accessToken: string) {
+  return metaFetch(`${META_BASE}/${igUserId}`, {
+    fields: 'shopping_product_tag_eligibility',
+    access_token: accessToken,
+  });
+}
+
 // ─── WhatsApp ───────────────────────────────────────
 
 export async function waGetPhoneNumber(phoneNumberId: string, accessToken: string) {
@@ -505,6 +535,51 @@ export async function waGetTemplates(wabaId: string, accessToken: string) {
 
 export async function waGetPhoneNumbers(wabaId: string, accessToken: string) {
   return metaFetch(`${META_BASE}/${wabaId}/phone_numbers`, { access_token: accessToken });
+}
+
+export async function waCreateTemplate(wabaId: string, accessToken: string, template: {
+  name: string;
+  category: 'MARKETING' | 'UTILITY' | 'AUTHENTICATION';
+  language: string;
+  components: Array<{
+    type: 'HEADER' | 'BODY' | 'FOOTER' | 'BUTTONS';
+    format?: 'TEXT' | 'IMAGE' | 'DOCUMENT' | 'VIDEO';
+    text?: string;
+    buttons?: Array<{
+      type: 'QUICK_REPLY' | 'URL' | 'PHONE_NUMBER';
+      text: string;
+      url?: string;
+      phone_number?: string;
+    }>;
+    example?: {
+      header_text?: string[];
+      body_text?: string[][];
+    };
+  }>;
+}) {
+  requireParam('name', template.name);
+  requireParam('category', template.category);
+  requireParam('language', template.language);
+
+  return metaPost(`${META_BASE}/${wabaId}/message_templates`, {
+    name: template.name,
+    category: template.category,
+    language: template.language,
+    components: template.components,
+  }, accessToken);
+}
+
+export async function waGetTemplateLibrary(accessToken: string, params?: {
+  search?: string;
+  topic?: string;
+  language?: string;
+}) {
+  const queryParams: Record<string, string> = { access_token: accessToken };
+  if (params?.search) queryParams.q = params.search;
+  if (params?.topic) queryParams.topic = params.topic;
+  if (params?.language) queryParams.language = params.language;
+
+  return metaFetch(`${META_BASE}/message_template_library`, queryParams);
 }
 
 // ─── Commerce API: Catalog Management ──────────────

@@ -5,6 +5,7 @@ import {
   igSearchHashtags, igGetHashtagMedia, igSendDirectMessage,
   igGetContainerStatus, igPublishContainer, igDeleteMedia,
   igGetComments, igReplyToComment, igGetAccount, igGetMedia, igGetInsights,
+  igGetAvailableCatalogs, igSearchCatalogProducts, igGetProductTags, igCheckShoppingEligibility,
   MetaAPIError,
 } from '../services/meta-api';
 
@@ -124,6 +125,46 @@ app.post('/media/:mediaId/product-tags', async (c) => {
     if (!token) return c.json({ error: 'access_token required' }, 400);
     const { products } = await c.req.json();
     return c.json(await igTagProducts(c.req.param('mediaId'), token, products));
+  } catch (e) { return handleError(e); }
+});
+
+app.get('/media/:mediaId/product-tags', async (c) => {
+  try {
+    const token = c.req.query('access_token');
+    if (!token) return c.json({ error: 'access_token required' }, 400);
+    return c.json(await igGetProductTags(c.req.param('mediaId'), token));
+  } catch (e) { return handleError(e); }
+});
+
+// ─── Shopping & Catalogs ────────────────────────────
+
+app.get('/catalogs/:igUserId', async (c) => {
+  try {
+    const token = c.req.query('access_token');
+    if (!token) return c.json({ error: 'access_token required' }, 400);
+    return c.json(await igGetAvailableCatalogs(c.req.param('igUserId'), token));
+  } catch (e) { return handleError(e); }
+});
+
+app.get('/catalog-products/:igUserId/:catalogId', async (c) => {
+  try {
+    const token = c.req.query('access_token');
+    if (!token) return c.json({ error: 'access_token required' }, 400);
+    const query = c.req.query('q');
+    return c.json(await igSearchCatalogProducts(
+      c.req.param('igUserId'),
+      c.req.param('catalogId'),
+      token,
+      query
+    ));
+  } catch (e) { return handleError(e); }
+});
+
+app.get('/shopping-eligibility/:igUserId', async (c) => {
+  try {
+    const token = c.req.query('access_token');
+    if (!token) return c.json({ error: 'access_token required' }, 400);
+    return c.json(await igCheckShoppingEligibility(c.req.param('igUserId'), token));
   } catch (e) { return handleError(e); }
 });
 

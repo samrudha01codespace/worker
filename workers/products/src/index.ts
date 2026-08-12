@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { productsRoutes } from './routes/products';
 import { checkoutRoutes } from './routes/checkout';
+import { contactsRoutes } from './routes/contacts';
 import { errorHandler } from '@smms/shared';
 
 export interface ProductsEnv {
@@ -24,6 +25,7 @@ app.get('/', (c) => c.json({ service: 'smms-products', status: 'ok' }));
 
 app.route('/products', productsRoutes);
 app.route('/checkout', checkoutRoutes);
+app.route('/contacts', contactsRoutes);
 
 app.notFound((c) => c.json({ success: false, error: 'Not found' }, 404));
 app.onError((err, c) => errorHandler(err));
